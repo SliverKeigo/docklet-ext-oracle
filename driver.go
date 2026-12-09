@@ -396,8 +396,76 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 	if err := rows.Err(); err != nil {
 		return fail(err)
 	}
+	rows.Close()
 	result.ElapsedMs = time.Since(started).Milliseconds()
+	if needsCharsetForms(result.Columns) {
+		if forms := charsetForms(ctx, s, statement); len(forms) == len(result.Columns) {
+			for i := range result.Columns {
+				result.Columns[i].DataType = nationalType(result.Columns[i].DataType, forms[i])
+			}
+		}
+	}
 	return result, nil
+}
+
+// describeForms answers each column's charset form (1 database, 2 national)
+// as digits. DBMS_SQL only parses the query, it does not run it. DESC_TAB2:
+// DESC_TAB's names stop at 32 bytes, and 12.2+ allows 128.
+const describeForms = `DECLARE
+  c INTEGER := DBMS_SQL.OPEN_CURSOR;
+  n INTEGER;
+  d DBMS_SQL.DESC_TAB2;
+  r VARCHAR2(4000);
+BEGIN
+  DBMS_SQL.PARSE(c, :1, DBMS_SQL.NATIVE);
+  DBMS_SQL.DESCRIBE_COLUMNS2(c, n, d);
+  FOR i IN 1 .. n LOOP
+    r := r || NVL(d(i).col_charsetform, 0);
+  END LOOP;
+  DBMS_SQL.CLOSE_CURSOR(c);
+  :2 := r;
+EXCEPTION WHEN OTHERS THEN
+  IF DBMS_SQL.IS_OPEN(c) THEN DBMS_SQL.CLOSE_CURSOR(c); END IF;
+  :2 := NULL;
+END;`
+
+// needsCharsetForms: go-ora cannot tell VARCHAR2 from NVARCHAR2 (nor CHAR
+// from NCHAR, CLOB from NCLOB); only those columns need asking.
+func needsCharsetForms(columns []QueryColumn) bool {
+	for _, c := range columns {
+		if strings.HasPrefix(c.DataType, "VARCHAR2") || strings.HasPrefix(c.DataType, "CHAR") || c.DataType == "CLOB" {
+			return true
+		}
+	}
+	return false
+}
+
+// charsetForms: nothing when the description fails (no DBMS_SQL, ...),
+// which leaves the names as go-ora gave them.
+func charsetForms(ctx context.Context, s *session, statement string) []int {
+	var forms sql.NullString
+	// go-ora needs an output string's buffer size.
+	if _, err := s.conn.ExecContext(ctx, describeForms, statement, goora.Out{Dest: &forms, Size: 4000}); err != nil || !forms.Valid {
+		return nil
+	}
+	out := make([]int, len(forms.String))
+	for i, c := range forms.String {
+		out[i] = int(c - '0')
+	}
+	return out
+}
+
+// nationalType: the national-charset name of a type, for form 2.
+func nationalType(name string, form int) string {
+	if form != 2 {
+		return name
+	}
+	for _, prefix := range []string{"VARCHAR2", "CHAR", "CLOB"} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			return "N" + prefix + rest
+		}
+	}
+	return name
 }
 
 func (d *OracleDriver) CancelQuery(id, query string) error {

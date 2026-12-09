@@ -150,6 +150,24 @@ func TestFormatsColumnTypesLikeDDL(t *testing.T) {
 	}
 }
 
+func TestNationalCharsetTypesAreNamed(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		form int
+		want string
+	}{
+		{"VARCHAR2(32)", 2, "NVARCHAR2(32)"}, {"VARCHAR2(32)", 1, "VARCHAR2(32)"},
+		{"CHAR(1)", 2, "NCHAR(1)"}, {"CLOB", 2, "NCLOB"}, {"NUMBER(20)", 2, "NUMBER(20)"},
+	} {
+		if got := nationalType(c.name, c.form); got != c.want {
+			t.Errorf("%s/%d: %s", c.name, c.form, got)
+		}
+	}
+	if needsCharsetForms([]QueryColumn{{DataType: "NUMBER"}, {DataType: "DATE"}}) || !needsCharsetForms([]QueryColumn{{DataType: "VARCHAR2(1)"}}) {
+		t.Error("needsCharsetForms")
+	}
+}
+
 func TestRecognizesTheSystemsNotNullChecks(t *testing.T) {
 	if !isNotNullCheck(`"NAME" IS NOT NULL`) || isNotNullCheck(`STATUS IN ('A', 'B')`) || isNotNullCheck(`"A" IS NOT NULL AND "B" > 0`) {
 		t.Error("isNotNullCheck")
@@ -271,8 +289,11 @@ func TestReadOnlyAgainstARealDatabase(t *testing.T) {
 			line, _ := json.Marshal(page.Rows[0])
 			t.Logf("  first row: %s", line)
 		}
-		for _, c := range page.Columns {
+		for i, c := range page.Columns {
 			t.Logf("  result column %s %s", c.Name, c.DataType)
+			if want := description.Columns[i].DataType; strings.HasPrefix(want, "NVARCHAR2") && c.DataType != want {
+				t.Errorf("result column %s is %s, table says %s", c.Name, c.DataType, want)
+			}
 		}
 		count, err := d.ExecuteQuery(id, QueryRequest{QueryID: "count", SQL: "SELECT COUNT(*) FROM " + user + "." + table, MaxRows: 1})
 		if err != nil {
