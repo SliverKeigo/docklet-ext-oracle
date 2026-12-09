@@ -1,0 +1,49 @@
+# Pushing a tag vX.Y.Z (matching manifest.json's version) publishes the
+# driver: a package per platform plus driver.json, which Docklet downloads.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            platform: darwin-arm64
+          - target: x86_64-apple-darwin
+            platform: darwin-x64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: ./scripts/package.sh ${{ matrix.target }}
+      - name: Archive
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tar -czf "docklet-driver-oracle-$version-${{ matrix.platform }}.tar.gz" -C dist/oracle manifest.json docklet-driver-oracle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: "*.tar.gz"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - run: python3 scripts/driver_entry.py "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" packages/*.tar.gz > driver.json
+      - run: cat driver.json
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" packages/*.tar.gz driver.json --title "$GITHUB_REF_NAME" --notes "Oracle driver for Docklet $GITHUB_REF_NAME. Needs Oracle Instant Client."
