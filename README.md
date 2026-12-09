@@ -1,23 +1,32 @@
 # docklet-ext-oracle
 
-Oracle driver for [Docklet](../docklet-app), implementing `DatabaseDriver` from
-`docklet-driver-api`.
+Oracle driver for [Docklet](https://github.com/SliverKeigo): a process Docklet
+starts and talks to over stdin/stdout, in the JSON-lines protocol of
+[docklet-driver-api](https://github.com/SliverKeigo/docklet-driver-api)
+(`protocol.rs`; mirrored in `protocol.go`).
 
-| | |
-|---|---|
-| Status | Phase 1 skeleton: every operation returns `DatabaseError::Unsupported`; no real connections |
-| docklet-driver-api | `0.1` (path dependency until published) |
-| Target database versions | Oracle 19c+ (planned) |
-| macOS architectures | arm64, x86_64 (pure Rust, no native client yet) |
-
-**Optional extension.** Not part of the default Docklet build. Real connections will need Oracle Instant Client; its installation, Apple Silicon support, dynamic library paths, code signing and redistribution terms must be evaluated before this driver links against it. Users install the client themselves; Docklet does not bundle it.
+Built on [go-ora](https://github.com/sijms/go-ora), Oracle's network protocol
+in pure Go: **no Oracle Instant Client**, one executable, Oracle Database 10.2
+to 23ai.
 
 ## Develop
 
 ```sh
-cargo check
-cargo test
+go test ./...                 # unit and protocol tests
+./scripts/package.sh          # dist/oracle, installable from Docklet's settings
 ```
 
-This crate does not depend on Native Shell or any UI. Passwords arrive as
-`docklet_driver_api::Secret` from the app's keychain layer and must never be logged.
+Read-only check against a real database (creates and changes nothing):
+
+```sh
+DOCKLET_ORACLE_TEST_HOST=... DOCKLET_ORACLE_TEST_PORT=1521 \
+DOCKLET_ORACLE_TEST_SID=orcl   # or DOCKLET_ORACLE_TEST_SERVICE=...
+DOCKLET_ORACLE_TEST_USER=... DOCKLET_ORACLE_TEST_PASSWORD=... \
+go test -run RealDatabase -v
+```
+
+## Release
+
+Set `version` in `manifest.json` and `DriverVersion` in `main.go`, then push
+the tag `v<version>`. The workflow builds darwin-arm64 and darwin-x64, and
+publishes them with `driver.json`, which Docklet reads to download the driver.
