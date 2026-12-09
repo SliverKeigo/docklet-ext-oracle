@@ -1,0 +1,22 @@
+[package]
+name = "docklet-ext-oracle"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Oracle driver for Docklet"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+# What Docklet runs: the driver as a process (`docklet_driver_api::protocol`).
+name = "docklet-driver-oracle"
+path = "src/bin/docklet-driver-oracle.rs"
+
+[dependencies]
+async-trait = "0.1"
+docklet-driver-api = { git = "https://github.com/SliverKeigo/docklet-driver-api", tag = "v0.1.0", features = ["protocol"] }
+# ODPI-C based; loads Oracle Instant Client at runtime, nothing to link at build time.
+oracle = "0.6.3"
+
+[dev-dependencies]
+futures-executor = "0.3"

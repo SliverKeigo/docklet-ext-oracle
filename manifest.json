@@ -1,0 +1,18 @@
+{
+  "id": "oracle",
+  "kind": "oracle",
+  "name": "Oracle",
+  "description": "Oracle Database 12c 及以上（需要 Oracle Instant Client）",
+  "version": "0.1.0",
+  "apiVersion": "0.1.0",
+  "executable": "docklet-driver-oracle",
+  "settings": [
+    {
+      "key": "clientDir",
+      "label": "Instant Client 目录",
+      "env": "DOCKLET_ORACLE_CLIENT_DIR",
+      "type": "directory",
+      "hint": "包含 libclntsh 的目录，例如 ~/oracle/instantclient_19_8；留空则按系统的库搜索路径查找"
+    }
+  ]
+}
