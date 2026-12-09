@@ -33,4 +33,6 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" packages/*.tar.gz driver.json --title "$GITHUB_REF_NAME" --notes "Oracle driver for Docklet $GITHUB_REF_NAME. Pure Go (go-ora): no Oracle Instant Client needed; Oracle Database 10.2 to 23ai."
+        run: |
+          gh release create "$GITHUB_REF_NAME" packages/*.tar.gz driver.json --title "$GITHUB_REF_NAME" \
+            --notes "Oracle driver for Docklet $GITHUB_REF_NAME. Pure Go (go-ora), no Oracle Instant Client needed. Oracle Database 10.2 to 23ai."
