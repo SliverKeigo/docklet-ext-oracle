@@ -75,8 +75,13 @@ func resultType(column *sql.ColumnType) string {
 	switch name {
 	case "NUMBER":
 		precision, scale, _ := column.DecimalSize()
+		// go-ora hands the scale over as Oracle's byte: 255 (or 129, -127)
+		// when the column has none, as a plain NUMBER or a computed value.
+		if scale == 255 || scale == 129 {
+			return "NUMBER"
+		}
 		switch {
-		case precision > 0 && scale != 0 && scale != -127:
+		case precision > 0 && scale != 0:
 			return fmt.Sprintf("NUMBER(%d,%d)", precision, scale)
 		case precision > 0:
 			return fmt.Sprintf("NUMBER(%d)", precision)
