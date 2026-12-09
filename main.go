@@ -9,7 +9,7 @@ import (
 )
 
 // DriverVersion must match manifest.json's version (a test checks).
-const DriverVersion = "0.1.2"
+const DriverVersion = "0.1.3"
 
 func bg() context.Context { return context.Background() }
 

@@ -11,22 +11,35 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
   release:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go vet ./... && go test ./...
       - name: Package
         run: |
           version="${GITHUB_REF_NAME#v}"
           mkdir -p packages
-          for target in darwin:arm64:darwin-arm64 darwin:amd64:darwin-x64; do
+          for target in darwin:arm64:darwin-arm64 darwin:amd64:darwin-x64 windows:amd64:windows-x64 windows:arm64:windows-arm64; do
             os="${target%%:*}"; rest="${target#*:}"; arch="${rest%%:*}"; platform="${rest#*:}"
             ./scripts/package.sh "$os" "$arch"
-            tar -czf "packages/docklet-driver-oracle-$version-$platform.tar.gz" -C dist/oracle manifest.json docklet-driver-oracle
+            tar -czf "packages/docklet-driver-oracle-$version-$platform.tar.gz" -C dist/oracle .
           done
       - run: python3 scripts/driver_entry.py "$GITHUB_REF_NAME" "$GITHUB_REPOSITORY" packages/*.tar.gz > driver.json
       - run: cat driver.json

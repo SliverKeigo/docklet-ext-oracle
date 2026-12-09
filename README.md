@@ -1,6 +1,6 @@
 # docklet-ext-oracle
 
-Docklet 的 Oracle 驱动，用 [go-ora](https://github.com/sijms/go-ora) 实现，不依赖 Oracle Instant Client。支持 Oracle 10.2 到 23ai，macOS arm64 / x64。
+Docklet 的 Oracle 驱动，用 [go-ora](https://github.com/sijms/go-ora) 实现，不依赖 Oracle Instant Client。支持 Oracle 10.2 到 23ai，macOS（arm64 / x64）和 Windows（x64 / arm64）。
 
 Docklet 会从本仓库的 Releases 自动下载安装和更新，通常不用手动装。
 
