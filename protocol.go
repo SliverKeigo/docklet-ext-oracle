@@ -14,7 +14,7 @@ import (
 )
 
 // APIVersion is the docklet-driver-api version these shapes follow.
-const APIVersion = "0.1.0"
+const APIVersion = "0.1.1"
 
 // ConnectionConfig is the Oracle variant of the API's ConnectionConfig
 // (`{"kind":"oracle", ...}`).
@@ -47,6 +47,7 @@ type Request struct {
 	Name       string            `json:"name"`
 	Query      string            `json:"query"`
 	Request    *QueryRequest     `json:"request"`
+	On         bool              `json:"on"`
 }
 
 type Response struct {
@@ -136,6 +137,8 @@ type QueryResult struct {
 	RowsAffected *int64        `json:"rowsAffected"`
 	Truncated    bool          `json:"truncated"`
 	ElapsedMs    int64         `json:"elapsedMs"`
+	// A transaction is open on the session: changes wait for commit or rollback.
+	InTransaction bool `json:"inTransaction"`
 }
 
 type IndexColumn struct {
@@ -225,6 +228,9 @@ type Driver interface {
 	CancelQuery(connection, query string) error
 	DescribeDetails(connection, schema, table string) (TableDetails, error)
 	ObjectDDL(connection, schema, name string) (string, error)
+	SetAutoCommit(connection string, on bool) error
+	Commit(connection string) error
+	Rollback(connection string) error
 }
 
 func handle(driver Driver, version string, r Request) (any, error) {
@@ -272,6 +278,12 @@ func handle(driver Driver, version string, r Request) (any, error) {
 		return driver.DescribeDetails(r.Connection, r.Schema, r.Table)
 	case "objectDdl":
 		return driver.ObjectDDL(r.Connection, r.Schema, r.Name)
+	case "setAutoCommit":
+		return nil, driver.SetAutoCommit(r.Connection, r.On)
+	case "commit":
+		return nil, driver.Commit(r.Connection)
+	case "rollback":
+		return nil, driver.Rollback(r.Connection)
 	}
 	return nil, &DatabaseError{Code: "unsupported", Kind: "oracle", Operation: r.Op}
 }

@@ -60,7 +60,7 @@ func served(t *testing.T) (send func(string), receive func() map[uint64]json.Raw
 func TestCallsAndErrorsCrossTheProcessBoundary(t *testing.T) {
 	send, receive := served(t)
 	cases := []struct{ request, response string }{
-		{`{"id":1,"op":"hello"}`, `{"id":1,"ok":{"kind":"oracle","apiVersion":"0.1.0","driverVersion":"9.9.9"}}`},
+		{`{"id":1,"op":"hello"}`, `{"id":1,"ok":{"kind":"oracle","apiVersion":"0.1.1","driverVersion":"9.9.9"}}`},
 		{`{"id":2,"op":"connect","config":{"kind":"oracle","host":"h","port":1521,"serviceName":"s","user":"u"},"password":"pw"}`,
 			`{"id":2,"ok":{"id":"c1","kind":"oracle","serverVersion":null}}`},
 		{`{"id":3,"op":"connect","config":{"kind":"oracle","host":"h","port":1521,"serviceName":"s","user":"u"},"password":"bad"}`,
@@ -348,5 +348,101 @@ func TestReadOnlyAgainstARealDatabase(t *testing.T) {
 	// The session still works after.
 	if _, err := d.ExecuteQuery(id, QueryRequest{QueryID: "after", SQL: "select 1 from dual", MaxRows: 1}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTransactionStatementsAreRecognized(t *testing.T) {
+	for sql, want := range map[string]string{
+		"commit": "commit", "COMMIT WORK;": "commit", "rollback": "rollback", "ROLLBACK WORK": "rollback",
+		"rollback to savepoint a": "", "ROLLBACK WORK TO a": "", "select 1 from dual": "", "": "",
+	} {
+		if got := transactionControl(sql); got != want {
+			t.Errorf("transactionControl(%q) = %q, want %q", sql, got, want)
+		}
+	}
+	for sql, want := range map[string]bool{
+		"create table t (a int)": true, "  /* x */ ALTER TABLE t ADD b INT": true, "truncate table t": true,
+		"insert into t values (1)": false, "begin null; end;": false, "select 1 from dual": false,
+	} {
+		if got := isDDL(sql); got != want {
+			t.Errorf("isDDL(%q) = %v, want %v", sql, got, want)
+		}
+	}
+}
+
+// Manual commit against a real database, on a table named by
+// DOCKLET_ORACLE_TEST_TX_TABLE: a DELETE of all its rows is seen by its own
+// session only, and is rolled back. The table's rows are left as they were.
+func TestManualCommitRollsBackAgainstARealDatabase(t *testing.T) {
+	env := func(name string) string { return os.Getenv("DOCKLET_ORACLE_TEST_" + name) }
+	table := env("TX_TABLE")
+	if env("HOST") == "" || table == "" {
+		t.Skip("DOCKLET_ORACLE_TEST_HOST or DOCKLET_ORACLE_TEST_TX_TABLE is not set")
+	}
+	port := 1521
+	json.Unmarshal([]byte(env("PORT")), &port)
+	config := ConnectionConfig{Kind: "oracle", Host: env("HOST"), Port: port, ServiceName: env("SERVICE"), User: env("USER")}
+	if env("SID") != "" {
+		config.ServiceName, config.ConnectBy = env("SID"), "sid"
+	}
+	password := env("PASSWORD")
+	d := NewOracleDriver()
+	connect := func() string {
+		summary, err := d.Connect(config, &password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return summary.ID
+	}
+	id, other := connect(), connect()
+	defer d.Disconnect(id)
+	defer d.Disconnect(other)
+	count := func(session string) string {
+		r, err := d.ExecuteQuery(session, QueryRequest{QueryID: "c", SQL: "SELECT COUNT(*) FROM " + table, MaxRows: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, _ := json.Marshal(r.Rows[0][0])
+		return string(v)
+	}
+	before := count(id)
+	if err := d.SetAutoCommit(id, false); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := d.ExecuteQuery(id, QueryRequest{QueryID: "d", SQL: "DELETE FROM " + table, MaxRows: 1, AllowMutation: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !deleted.InTransaction {
+		t.Fatal("a DELETE in manual commit should leave a transaction open")
+	}
+	if got := count(other); got != before {
+		t.Fatalf("another session saw %s rows before the commit, want %s", got, before)
+	}
+	if err := d.Rollback(id); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(id); got != before {
+		t.Fatalf("after rollback: %s rows, want %s", got, before)
+	}
+	r, _ := d.ExecuteQuery(id, QueryRequest{QueryID: "s", SQL: "SELECT 1 FROM dual", MaxRows: 1})
+	if r.InTransaction {
+		t.Fatal("rollback should end the transaction")
+	}
+}
+
+func TestPLSQLKeepsItsTerminator(t *testing.T) {
+	cases := map[string]string{
+		"SELECT 1 FROM dual;": "SELECT 1 FROM dual",
+		"BEGIN NULL; END;":    "BEGIN NULL; END;",
+		"create or replace procedure p as begin null; end;":      "create or replace procedure p as begin null; end;",
+		"CREATE OR REPLACE EDITIONABLE PACKAGE BODY k AS END k;": "CREATE OR REPLACE EDITIONABLE PACKAGE BODY k AS END k;",
+		"CREATE TABLE t (a NUMBER);":                             "CREATE TABLE t (a NUMBER)",
+		"CREATE OR REPLACE VIEW v AS SELECT 1 a FROM dual;":      "CREATE OR REPLACE VIEW v AS SELECT 1 a FROM dual",
+	}
+	for in, want := range cases {
+		if got := stripTerminator(in); got != want {
+			t.Errorf("stripTerminator(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

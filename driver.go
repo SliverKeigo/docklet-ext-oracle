@@ -18,9 +18,70 @@ const connectTimeout = 20 * time.Second
 
 // session is one open connection: a single Oracle session, so what a
 // statement sets (DBMS_METADATA transforms, NLS) holds for the next.
+//
+// Statements commit as they run (auto-commit) until the app turns it off;
+// then the first change opens a transaction (`tx`) that every statement runs
+// in, read or write, until Commit or Rollback ends it.
 type session struct {
 	db   *sql.DB
 	conn *sql.Conn
+
+	mu         sync.Mutex
+	autoCommit bool
+	tx         *sql.Tx
+}
+
+// queryer is what statements run on: the session, or its open transaction.
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// on answers where statements run now: inside the open transaction, if any.
+func (s *session) on() queryer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tx != nil {
+		return s.tx
+	}
+	return s.conn
+}
+
+func (s *session) inTransaction() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tx != nil
+}
+
+// begin opens the transaction a change runs in, unless one is open or
+// statements commit by themselves.
+func (s *session) begin(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.autoCommit || s.tx != nil {
+		return nil
+	}
+	tx, err := s.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	s.tx = tx
+	return nil
+}
+
+// end commits or rolls back the open transaction; nothing open, nothing happens.
+func (s *session) end(commit bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tx == nil {
+		return nil
+	}
+	tx := s.tx
+	s.tx = nil
+	if commit {
+		return tx.Commit()
+	}
+	return tx.Rollback()
 }
 
 type OracleDriver struct {
@@ -85,10 +146,12 @@ func open(config ConnectionConfig, password *string) (*session, error) {
 		db.Close()
 		return nil, connectError(err)
 	}
-	return &session{db: db, conn: conn}, nil
+	return &session{db: db, conn: conn, autoCommit: true}, nil
 }
 
+// close rolls back what is not committed: closing must not commit for the user.
 func (s *session) close() error {
+	s.end(false)
 	s.conn.Close()
 	return s.db.Close()
 }
@@ -108,7 +171,7 @@ func (s *session) strings(query string, args ...any) ([]string, error) {
 
 // text answers a query with every value as text (dates through TO_CHAR).
 func (s *session) text(query string, args ...any) ([][]sql.NullString, error) {
-	rows, err := s.conn.QueryContext(context.Background(), query, args...)
+	rows, err := s.on().QueryContext(context.Background(), query, args...)
 	if err != nil {
 		return nil, queryError(err, "")
 	}
@@ -259,7 +322,7 @@ func (d *OracleDriver) DescribeTable(id, schema, table string) (TableDescription
 	if err != nil {
 		return TableDescription{}, err
 	}
-	rows, err := s.conn.QueryContext(context.Background(), `
+	rows, err := s.on().QueryContext(context.Background(), `
 		SELECT c.column_name, c.data_type, c.char_length, c.data_precision, c.data_scale,
 		       c.nullable, c.data_default,
 		       CASE WHEN pk.column_name IS NULL THEN 0 ELSE 1 END, cm.comments
@@ -348,21 +411,45 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 	result := QueryResult{QueryID: request.QueryID, Columns: []QueryColumn{}, Rows: [][]Value{}}
 	fail := func(err error) (QueryResult, error) { return QueryResult{}, queryError(err, request.QueryID) }
 
+	finish := func() (QueryResult, error) {
+		result.InTransaction = s.inTransaction()
+		result.ElapsedMs = time.Since(started).Milliseconds()
+		return result, nil
+	}
+	switch kind := transactionControl(statement); kind {
+	case "commit", "rollback":
+		// Typed in the editor: ends the session's transaction, as the toolbar does.
+		if err := s.end(kind == "commit"); err != nil {
+			return fail(err)
+		}
+		return finish()
+	}
+	if isMutation(statement) && !isDDL(statement) {
+		if err := s.begin(ctx); err != nil {
+			return fail(err)
+		}
+	}
+
 	if !returnsRows(statement) {
-		done, err := s.conn.ExecContext(ctx, statement)
+		done, err := s.on().ExecContext(ctx, statement)
 		if err != nil {
 			return fail(err)
+		}
+		// Oracle commits before and after DDL: an open transaction is over.
+		if isDDL(statement) {
+			if err := s.end(true); err != nil {
+				return fail(err)
+			}
 		}
 		if !isPLSQL(statement) {
 			if affected, err := done.RowsAffected(); err == nil {
 				result.RowsAffected = &affected
 			}
 		}
-		result.ElapsedMs = time.Since(started).Milliseconds()
-		return result, nil
+		return finish()
 	}
 
-	rows, err := s.conn.QueryContext(ctx, statement)
+	rows, err := s.on().QueryContext(ctx, statement)
 	if err != nil {
 		return fail(err)
 	}
@@ -397,6 +484,7 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 		return fail(err)
 	}
 	rows.Close()
+	result.InTransaction = s.inTransaction()
 	result.ElapsedMs = time.Since(started).Milliseconds()
 	if needsCharsetForms(result.Columns) {
 		if forms := charsetForms(ctx, s, statement); len(forms) == len(result.Columns) {
@@ -445,7 +533,7 @@ func needsCharsetForms(columns []QueryColumn) bool {
 func charsetForms(ctx context.Context, s *session, statement string) []int {
 	var forms sql.NullString
 	// go-ora needs an output string's buffer size.
-	if _, err := s.conn.ExecContext(ctx, describeForms, statement, goora.Out{Dest: &forms, Size: 4000}); err != nil || !forms.Valid {
+	if _, err := s.on().ExecContext(ctx, describeForms, statement, goora.Out{Dest: &forms, Size: 4000}); err != nil || !forms.Valid {
 		return nil
 	}
 	out := make([]int, len(forms.String))
@@ -466,6 +554,47 @@ func nationalType(name string, form int) string {
 		}
 	}
 	return name
+}
+
+// SetAutoCommit: on, each statement commits as it runs (an open transaction
+// is committed first, as JDBC's setAutoCommit does); off, changes wait for
+// Commit or Rollback.
+func (d *OracleDriver) SetAutoCommit(id string, on bool) error {
+	s, err := d.session(id)
+	if err != nil {
+		return err
+	}
+	if on {
+		if err := s.end(true); err != nil {
+			return queryError(err, "")
+		}
+	}
+	s.mu.Lock()
+	s.autoCommit = on
+	s.mu.Unlock()
+	return nil
+}
+
+func (d *OracleDriver) Commit(id string) error {
+	s, err := d.session(id)
+	if err != nil {
+		return err
+	}
+	if err := s.end(true); err != nil {
+		return queryError(err, "")
+	}
+	return nil
+}
+
+func (d *OracleDriver) Rollback(id string) error {
+	s, err := d.session(id)
+	if err != nil {
+		return err
+	}
+	if err := s.end(false); err != nil {
+		return queryError(err, "")
+	}
+	return nil
 }
 
 func (d *OracleDriver) CancelQuery(id, query string) error {

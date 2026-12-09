@@ -307,7 +307,7 @@ func metadataDDL(s *session, query string, args ...any) (string, error) {
 
 // objectDDL: the table's or view's DDL, then its other indexes, comments and triggers.
 func objectDDL(s *session, schema, name string) (string, error) {
-	if _, err := s.conn.ExecContext(bg(), `BEGIN
+	if _, err := s.on().ExecContext(bg(), `BEGIN
 		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE);
 		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'PRETTY', TRUE);
 		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE);
