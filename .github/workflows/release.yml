@@ -18,7 +18,7 @@ jobs:
             platform: darwin-arm64
           - target: x86_64-apple-darwin
             platform: darwin-x64
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add ${{ matrix.target }}
