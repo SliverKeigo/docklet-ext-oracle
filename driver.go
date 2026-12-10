@@ -129,6 +129,10 @@ func connectURL(config ConnectionConfig, password *string) (string, error) {
 	// go-ora defaults to PREFETCH_ROWS=25 (40 round trips per 1000 rows).
 	// 1000 cuts multi-row fetches and exports to a single round trip per 1k rows.
 	options := map[string]string{"PREFETCH_ROWS": "1000"}
+	if config.SSLMode == "require" || config.SSLMode == "prefer" {
+		options["SSL"] = "enable"
+		options["SSL Verify"] = "false"
+	}
 	if config.ConnectBy == "sid" {
 		options["SID"] = name
 		return goora.BuildUrl(host, config.Port, "", config.User, *password, options), nil

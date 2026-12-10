@@ -26,6 +26,8 @@ type ConnectionConfig struct {
 	// "serviceName" (the default) or "sid".
 	ConnectBy string `json:"connectBy"`
 	User      string `json:"user"`
+	// "disable" (default), "prefer", or "require".
+	SSLMode string `json:"sslMode,omitempty"`
 }
 
 type QueryRequest struct {

@@ -1,10 +1,15 @@
 # docklet-ext-oracle
 
-Docklet 的 Oracle 驱动，用 [go-ora](https://github.com/sijms/go-ora) 实现，不依赖 Oracle Instant Client。支持 Oracle 10.2 到 23ai，macOS（arm64 / x64）和 Windows（x64 / arm64）。
+Docklet 的 Oracle 驱动，基于纯 Go [go-ora](https://github.com/sijms/go-ora) 实现，无需安装 Oracle Instant Client。支持 Oracle 10.2 至 23ai，覆盖 macOS（arm64 / x64）和 Windows（x64 / arm64）。
 
-Docklet 会从本仓库的 Releases 自动下载安装和更新，通常不用手动装。
+可在 Docklet 的「设置 → 驱动」中手动下载安装或升级到指定发布版本，也可以在本地构建后选择「从目录安装…」。
 
-驱动作为独立进程运行，按 [docklet-driver-api](https://github.com/SliverKeigo/docklet-driver-api) 定义的协议通过 stdin/stdout 收发 JSON 行。
+驱动作为独立进程运行，按 [docklet-driver-api](https://github.com/SliverKeigo/docklet-driver-api) 协议通过 stdin/stdout 收发 JSON 行，支持：
+
+- Service Name 与 SID 连接方式，支持 TLS/SSL 加密（`sslMode`: `disable` / `prefer` / `require`）
+- 模式、表、视图、列、索引、约束、外键、触发器、表统计信息及 `DBMS_METADATA` DDL 读取与批量导出
+- 手动提交 / 自动提交事务管理（`commit` / `rollback`）与查询取消（`cancelQuery`）
+- 大结果集预取（`PREFETCH_ROWS=1000`）与字符集表单缓存优化
 
 ## 开发
 
@@ -26,7 +31,7 @@ go test -count=1 -run RealDatabase -v
 
 ## 发布
 
-改 `manifest.json` 的 `version` 和 `main.go` 的 `DriverVersion`，推送后打 tag `v<version>`。CI 会编译两个平台，连同 `driver.json` 一起发到 Releases，Docklet 下次启动时更新。
+同步更新 `manifest.json` 的 `version` 与 `main.go` 的 `DriverVersion`，推送后打 tag `v<version>`。GitHub Actions 会交叉编译各平台产物并连同 `driver.json` 发布到 Releases。
 
 ## License
 

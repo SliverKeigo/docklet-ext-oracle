@@ -200,6 +200,11 @@ func TestRejectsBadConfigBeforeTheNetwork(t *testing.T) {
 	if url, _ := connectURL(sid, &pw); !strings.Contains(url, "SID=orcl") {
 		t.Error(url)
 	}
+	tlsCfg := good
+	tlsCfg.SSLMode = "require"
+	if url, _ := connectURL(tlsCfg, &pw); !strings.Contains(url, "SSL=enable") {
+		t.Error(url)
+	}
 	if _, err := NewOracleDriver().ListSchemas("nope"); err.(*DatabaseError).Code != "unknownConnection" {
 		t.Error(err)
 	}
