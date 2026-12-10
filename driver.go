@@ -285,15 +285,24 @@ func (d *OracleDriver) ListSchemas(id string) ([]SchemaInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Users created for applications, plus the session's own schema.
-	names, err := s.strings(`SELECT username FROM all_users
-		WHERE oracle_maintained = 'N' OR username = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
-		ORDER BY username`)
+	// Own schema always, plus non-system schemas where the current user can
+	// actually see at least one table or view (all_users alone lists every
+	// account on the instance even when the user has zero grants on it).
+	names, err := s.strings(`SELECT u.username FROM all_users u
+		WHERE u.username = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+		   OR (
+		     u.oracle_maintained = 'N'
+		     AND u.username IN (SELECT owner FROM all_tables UNION SELECT owner FROM all_views)
+		   )
+		ORDER BY u.username`)
 	if e, ok := err.(*DatabaseError); ok && e.SQLState != nil && *e.SQLState == "ORA-00904" {
-		names, err = s.strings(`SELECT username FROM all_users
-			WHERE username NOT IN (` + oracleSchemas + `) AND username NOT LIKE 'APEX_%'
-			   OR username = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
-			ORDER BY username`)
+		names, err = s.strings(`SELECT u.username FROM all_users u
+			WHERE u.username = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')
+			   OR (
+			     u.username NOT IN (` + oracleSchemas + `) AND u.username NOT LIKE 'APEX_%'
+			     AND u.username IN (SELECT owner FROM all_tables UNION SELECT owner FROM all_views)
+			   )
+			ORDER BY u.username`)
 	}
 	if err != nil {
 		return nil, err

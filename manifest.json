@@ -3,7 +3,7 @@
   "kind": "oracle",
   "name": "Oracle",
   "description": "Oracle Database 10.2 至 23ai（纯 Go 实现，无需 Oracle Instant Client）",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "apiVersion": "0.1.2",
   "executable": "docklet-driver-oracle",
   "settings": []
