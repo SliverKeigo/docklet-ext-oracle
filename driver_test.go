@@ -60,7 +60,7 @@ func served(t *testing.T) (send func(string), receive func() map[uint64]json.Raw
 func TestCallsAndErrorsCrossTheProcessBoundary(t *testing.T) {
 	send, receive := served(t)
 	cases := []struct{ request, response string }{
-		{`{"id":1,"op":"hello"}`, `{"id":1,"ok":{"kind":"oracle","apiVersion":"0.1.1","driverVersion":"9.9.9"}}`},
+		{`{"id":1,"op":"hello"}`, `{"id":1,"ok":{"kind":"oracle","apiVersion":"0.1.2","driverVersion":"9.9.9"}}`},
 		{`{"id":2,"op":"connect","config":{"kind":"oracle","host":"h","port":1521,"serviceName":"s","user":"u"},"password":"pw"}`,
 			`{"id":2,"ok":{"id":"c1","kind":"oracle","serverVersion":null}}`},
 		{`{"id":3,"op":"connect","config":{"kind":"oracle","host":"h","port":1521,"serviceName":"s","user":"u"},"password":"bad"}`,
@@ -444,5 +444,57 @@ func TestPLSQLKeepsItsTerminator(t *testing.T) {
 		if got := stripTerminator(in); got != want {
 			t.Errorf("stripTerminator(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Read-only: lists the test user's objects and exports each table's DDL.
+func TestExportListsObjectsAndDDLAgainstARealDatabase(t *testing.T) {
+	env := func(name string) string { return os.Getenv("DOCKLET_ORACLE_TEST_" + name) }
+	if env("HOST") == "" {
+		t.Skip("DOCKLET_ORACLE_TEST_HOST is not set")
+	}
+	port := 1521
+	json.Unmarshal([]byte(env("PORT")), &port)
+	config := ConnectionConfig{Kind: "oracle", Host: env("HOST"), Port: port, ServiceName: env("SERVICE"), User: env("USER")}
+	if env("SID") != "" {
+		config.ServiceName, config.ConnectBy = env("SID"), "sid"
+	}
+	password := env("PASSWORD")
+	d := NewOracleDriver()
+	summary, err := d.Connect(config, &password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Disconnect(summary.ID)
+	schema := strings.ToUpper(env("USER"))
+	objects, err := d.ListObjects(summary.ID, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]int{}
+	for _, o := range objects {
+		kinds[o.Kind]++
+	}
+	t.Logf("%d objects: %v", len(objects), kinds)
+	exported := 0
+	for _, o := range objects {
+		if exported == 5 {
+			break
+		}
+		ddl, err := d.ExportDDL(summary.ID, schema, o.Kind, o.Name)
+		if err != nil {
+			t.Fatalf("%s %s: %v", o.Kind, o.Name, err)
+		}
+		if o.Kind == "TABLE" && strings.Contains(ddl.DDL, "FOREIGN KEY") {
+			t.Errorf("%s: foreign keys should come apart:\n%s", o.Name, ddl.DDL)
+		}
+		if !strings.HasPrefix(strings.TrimSpace(ddl.DDL), "CREATE") {
+			t.Errorf("%s %s: %q", o.Kind, o.Name, ddl.DDL[:min(80, len(ddl.DDL))])
+		}
+		exported++
+	}
+	// The table tab's DDL still has its foreign keys inline.
+	if _, err := d.ObjectDDL(summary.ID, schema, "NOPE_NOT_THERE"); err == nil {
+		t.Error("a missing table should fail")
 	}
 }

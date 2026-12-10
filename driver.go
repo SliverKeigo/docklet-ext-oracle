@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,10 +26,13 @@ const connectTimeout = 20 * time.Second
 type session struct {
 	db   *sql.DB
 	conn *sql.Conn
+	user string
 
-	mu         sync.Mutex
-	autoCommit bool
-	tx         *sql.Tx
+	mu            sync.Mutex
+	autoCommit    bool
+	tx            *sql.Tx
+	charsetCache  map[string][]int
+	noDbaSegments bool
 }
 
 // queryer is what statements run on: the session, or its open transaction.
@@ -54,14 +58,16 @@ func (s *session) inTransaction() bool {
 }
 
 // begin opens the transaction a change runs in, unless one is open or
-// statements commit by themselves.
-func (s *session) begin(ctx context.Context) error {
+// statements commit by themselves. Uses context.Background() because Go's
+// database/sql rolls back a Tx as soon as the BeginTx context is canceled
+// (which would otherwise happen when the first statement's defer cancel() runs).
+func (s *session) begin() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.autoCommit || s.tx != nil {
 		return nil
 	}
-	tx, err := s.conn.BeginTx(ctx, nil)
+	tx, err := s.conn.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -120,10 +126,14 @@ func connectURL(config ConnectionConfig, password *string) (string, error) {
 		return "", invalidConfig("password is required")
 	}
 	host, name := strings.TrimSpace(config.Host), strings.TrimSpace(config.ServiceName)
+	// go-ora defaults to PREFETCH_ROWS=25 (40 round trips per 1000 rows).
+	// 1000 cuts multi-row fetches and exports to a single round trip per 1k rows.
+	options := map[string]string{"PREFETCH_ROWS": "1000"}
 	if config.ConnectBy == "sid" {
-		return goora.BuildUrl(host, config.Port, "", config.User, *password, map[string]string{"SID": name}), nil
+		options["SID"] = name
+		return goora.BuildUrl(host, config.Port, "", config.User, *password, options), nil
 	}
-	return goora.BuildUrl(host, config.Port, name, config.User, *password, nil), nil
+	return goora.BuildUrl(host, config.Port, name, config.User, *password, options), nil
 }
 
 func open(config ConnectionConfig, password *string) (*session, error) {
@@ -146,7 +156,7 @@ func open(config ConnectionConfig, password *string) (*session, error) {
 		db.Close()
 		return nil, connectError(err)
 	}
-	return &session{db: db, conn: conn, autoCommit: true}, nil
+	return &session{db: db, conn: conn, user: strings.ToUpper(strings.TrimSpace(config.User)), autoCommit: true, charsetCache: map[string][]int{}}, nil
 }
 
 // close rolls back what is not committed: closing must not commit for the user.
@@ -425,7 +435,7 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 		return finish()
 	}
 	if isMutation(statement) && !isDDL(statement) {
-		if err := s.begin(ctx); err != nil {
+		if err := s.begin(); err != nil {
 			return fail(err)
 		}
 	}
@@ -440,6 +450,9 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 			if err := s.end(true); err != nil {
 				return fail(err)
 			}
+			s.mu.Lock()
+			clear(s.charsetCache)
+			s.mu.Unlock()
 		}
 		if !isPLSQL(statement) {
 			if affected, err := done.RowsAffected(); err == nil {
@@ -458,9 +471,17 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 	if err != nil {
 		return fail(err)
 	}
-	for _, column := range types {
-		result.Columns = append(result.Columns, QueryColumn{Name: column.Name(), DataType: resultType(column)})
+	result.Columns = make([]QueryColumn, len(types))
+	metas := make([]columnMeta, len(types))
+	for i, column := range types {
+		result.Columns[i] = QueryColumn{Name: column.Name(), DataType: resultType(column)}
+		metas[i] = newColumnMeta(column)
 	}
+	capHint := int(request.MaxRows)
+	if capHint <= 0 || capHint > 1024 {
+		capHint = 1024
+	}
+	result.Rows = make([][]Value, 0, capHint)
 	raw := make([]any, len(types))
 	targets := make([]any, len(types))
 	for i := range raw {
@@ -476,7 +497,7 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 		}
 		row := make([]Value, len(types))
 		for i, value := range raw {
-			row[i] = cell(value, types[i])
+			row[i] = cellWithMeta(value, metas[i])
 		}
 		result.Rows = append(result.Rows, row)
 	}
@@ -528,9 +549,23 @@ func needsCharsetForms(columns []QueryColumn) bool {
 	return false
 }
 
+// Trailing OFFSET ... FETCH ... clause stripped so paging and export batches
+// share one cached DBMS_SQL column description instead of re-parsing every page.
+var trailingPageClause = regexp.MustCompile(`(?is)\s+OFFSET\s+\d+\s+ROWS\s+FETCH\s+NEXT\s+\d+\s+ROWS\s+ONLY\s*$`)
+
 // charsetForms: nothing when the description fails (no DBMS_SQL, ...),
-// which leaves the names as go-ora gave them.
+// which leaves the names as go-ora gave them. Cached per session by statement
+// shape so repeated queries, page flips and export batches avoid an extra
+// PL/SQL round trip on every execution.
 func charsetForms(ctx context.Context, s *session, statement string) []int {
+	key := trailingPageClause.ReplaceAllString(strings.TrimSpace(statement), "")
+	s.mu.Lock()
+	if cached, ok := s.charsetCache[key]; ok {
+		s.mu.Unlock()
+		return cached
+	}
+	s.mu.Unlock()
+
 	var forms sql.NullString
 	// go-ora needs an output string's buffer size.
 	if _, err := s.on().ExecContext(ctx, describeForms, statement, goora.Out{Dest: &forms, Size: 4000}); err != nil || !forms.Valid {
@@ -540,6 +575,14 @@ func charsetForms(ctx context.Context, s *session, statement string) []int {
 	for i, c := range forms.String {
 		out[i] = int(c - '0')
 	}
+	s.mu.Lock()
+	if s.charsetCache != nil {
+		if len(s.charsetCache) >= 256 {
+			clear(s.charsetCache)
+		}
+		s.charsetCache[key] = out
+	}
+	s.mu.Unlock()
 	return out
 }
 
@@ -614,6 +657,22 @@ func (d *OracleDriver) DescribeDetails(id, schema, table string) (TableDetails, 
 		return TableDetails{}, err
 	}
 	return details(s, schema, table)
+}
+
+func (d *OracleDriver) ListObjects(id, schema string) ([]SchemaObject, error) {
+	s, err := d.session(id)
+	if err != nil {
+		return nil, err
+	}
+	return listObjects(s, schema)
+}
+
+func (d *OracleDriver) ExportDDL(id, schema, kind, name string) (ExportedDdl, error) {
+	s, err := d.session(id)
+	if err != nil {
+		return ExportedDdl{}, err
+	}
+	return exportDDL(s, schema, kind, name)
 }
 
 func (d *OracleDriver) ObjectDDL(id, schema, name string) (string, error) {

@@ -239,16 +239,29 @@ func stats(s *session, schema, table string) (TableStats, error) {
 	if len(rows) > 0 {
 		out.Created, out.LastDDL = opt(rows[0][0]), opt(rows[0][1])
 	}
-	// DBA_SEGMENTS needs a privilege; the user's own tables are in USER_SEGMENTS.
-	for _, query := range []string{
-		"SELECT SUM(bytes) FROM dba_segments WHERE owner = :1 AND segment_name = :2",
-		"SELECT SUM(bytes) FROM user_segments WHERE USER = :1 AND segment_name = :2",
-	} {
-		if found, err := s.text(query, schema, table); err == nil && len(found) > 0 {
+	// Prefer USER_SEGMENTS for the session's own schema (avoids ORA-00942 and
+	// DBA_SEGMENTS overhead); fall back to DBA_SEGMENTS for other schemas once.
+	if strings.EqualFold(schema, s.user) {
+		if found, err := s.text("SELECT SUM(bytes) FROM user_segments WHERE segment_name = :1", table); err == nil && len(found) > 0 {
 			if size := optInt(found[0][0]); size != nil {
 				out.SizeBytes = size
-				break
+				return out, nil
 			}
+		}
+	}
+	s.mu.Lock()
+	skipDba := s.noDbaSegments
+	s.mu.Unlock()
+	if !skipDba {
+		found, err := s.text("SELECT SUM(bytes) FROM dba_segments WHERE owner = :1 AND segment_name = :2", schema, table)
+		if err == nil && len(found) > 0 {
+			if size := optInt(found[0][0]); size != nil {
+				out.SizeBytes = size
+			}
+		} else if e, ok := err.(*DatabaseError); ok && e.SQLState != nil && *e.SQLState == "ORA-00942" {
+			s.mu.Lock()
+			s.noDbaSegments = true
+			s.mu.Unlock()
 		}
 	}
 	return out, nil
@@ -311,6 +324,7 @@ func objectDDL(s *session, schema, name string) (string, error) {
 		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE);
 		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'PRETTY', TRUE);
 		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE);
+		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'REF_CONSTRAINTS', TRUE);
 	END;`); err != nil {
 		return "", queryError(err, "")
 	}
@@ -358,4 +372,104 @@ func objectDDL(s *session, schema, name string) (string, error) {
 		}
 	}
 	return strings.Join(parts, "\n\n"), nil
+}
+
+// listObjects: every object of `schema` an export script can write, with each
+// table's same-schema foreign-key targets so data loads in dependency order.
+func listObjects(s *session, schema string) ([]SchemaObject, error) {
+	tableRows, err := s.strings(`SELECT table_name FROM all_tables
+		WHERE owner = :1 AND nested = 'NO' AND secondary = 'N' AND dropped = 'NO'
+		ORDER BY table_name`, schema)
+	if err != nil {
+		return nil, err
+	}
+	refRows, err := s.text(`
+		SELECT DISTINCT k.table_name, r.table_name
+		FROM all_constraints k
+		JOIN all_constraints r ON r.owner = k.r_owner AND r.constraint_name = k.r_constraint_name
+		WHERE k.owner = :1 AND k.constraint_type = 'R' AND r.owner = :2`, schema, schema)
+	if err != nil {
+		return nil, err
+	}
+	refs := map[string][]string{}
+	for _, row := range refRows {
+		refs[row[0].String] = append(refs[row[0].String], row[1].String)
+	}
+	out := make([]SchemaObject, 0, len(tableRows))
+	for _, name := range tableRows {
+		r := refs[name]
+		if r == nil {
+			r = []string{}
+		}
+		out = append(out, SchemaObject{Kind: "TABLE", Name: name, References: r})
+	}
+	otherRows, err := s.text(`
+		SELECT object_type, object_name
+		FROM all_objects
+		WHERE owner = :1
+		  AND object_type IN ('TYPE', 'SEQUENCE', 'VIEW', 'FUNCTION', 'PROCEDURE', 'PACKAGE', 'TRIGGER')
+		  AND object_name NOT LIKE 'BIN$%'
+		ORDER BY object_type, object_name`, schema)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range otherRows {
+		out = append(out, SchemaObject{Kind: row[0].String, Name: row[1].String, References: []string{}})
+	}
+	return out, nil
+}
+
+// exportDDL: one object's DDL for an export script, with a table's foreign
+// keys separated so rows can load before constraints are added.
+func exportDDL(s *session, schema, kind, name string) (ExportedDdl, error) {
+	refParam := "TRUE"
+	if kind == "TABLE" {
+		refParam = "FALSE"
+	}
+	if _, err := s.on().ExecContext(bg(), `BEGIN
+		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE);
+		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'PRETTY', TRUE);
+		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE);
+		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'REF_CONSTRAINTS', `+refParam+`);
+	END;`); err != nil {
+		return ExportedDdl{}, queryError(err, "")
+	}
+	var parts []string
+	add := func(ddl string, err error) error {
+		if err == nil && ddl != "" {
+			parts = append(parts, ddl)
+		}
+		return err
+	}
+	if err := add(metadataDDL(s, "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual", kind, name, schema)); err != nil {
+		return ExportedDdl{}, err
+	}
+	var foreignKeys string
+	if kind == "TABLE" {
+		found, err := indexes(s, schema, name)
+		if err != nil {
+			return ExportedDdl{}, err
+		}
+		for _, index := range found {
+			if index.Constraint != nil {
+				continue
+			}
+			owner := schema
+			if owners, err := s.strings("SELECT owner FROM all_indexes WHERE index_name = :1 AND table_owner = :2", index.Name, schema); err == nil && len(owners) > 0 {
+				owner = owners[0]
+			}
+			if err := add(metadataDDL(s, "SELECT DBMS_METADATA.GET_DDL('INDEX', :1, :2) FROM dual", index.Name, owner)); err != nil {
+				return ExportedDdl{}, err
+			}
+		}
+		if err := add(metadataDDL(s, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('COMMENT', :1, :2) FROM dual", name, schema)); err != nil {
+			return ExportedDdl{}, err
+		}
+		fk, err := metadataDDL(s, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('REF_CONSTRAINT', :1, :2) FROM dual", name, schema)
+		if err != nil {
+			return ExportedDdl{}, err
+		}
+		foreignKeys = fk
+	}
+	return ExportedDdl{DDL: strings.Join(parts, "\n\n"), ForeignKeys: foreignKeys}, nil
 }

@@ -14,7 +14,7 @@ import (
 )
 
 // APIVersion is the docklet-driver-api version these shapes follow.
-const APIVersion = "0.1.1"
+const APIVersion = "0.1.2"
 
 // ConnectionConfig is the Oracle variant of the API's ConnectionConfig
 // (`{"kind":"oracle", ...}`).
@@ -48,6 +48,21 @@ type Request struct {
 	Query      string            `json:"query"`
 	Request    *QueryRequest     `json:"request"`
 	On         bool              `json:"on"`
+	Kind       string            `json:"kind"`
+}
+
+// SchemaObject: an object an export can write.
+type SchemaObject struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	// Tables: the tables of the same schema its foreign keys point to.
+	References []string `json:"references"`
+}
+
+// ExportedDdl: an object's DDL for an export script, a table's foreign keys apart.
+type ExportedDdl struct {
+	DDL         string `json:"ddl"`
+	ForeignKeys string `json:"foreignKeys"`
 }
 
 type Response struct {
@@ -228,6 +243,8 @@ type Driver interface {
 	CancelQuery(connection, query string) error
 	DescribeDetails(connection, schema, table string) (TableDetails, error)
 	ObjectDDL(connection, schema, name string) (string, error)
+	ListObjects(connection, schema string) ([]SchemaObject, error)
+	ExportDDL(connection, schema, kind, name string) (ExportedDdl, error)
 	SetAutoCommit(connection string, on bool) error
 	Commit(connection string) error
 	Rollback(connection string) error
@@ -278,6 +295,10 @@ func handle(driver Driver, version string, r Request) (any, error) {
 		return driver.DescribeDetails(r.Connection, r.Schema, r.Table)
 	case "objectDdl":
 		return driver.ObjectDDL(r.Connection, r.Schema, r.Name)
+	case "listObjects":
+		return driver.ListObjects(r.Connection, r.Schema)
+	case "exportDdl":
+		return driver.ExportDDL(r.Connection, r.Schema, r.Kind, r.Name)
 	case "setAutoCommit":
 		return nil, driver.SetAutoCommit(r.Connection, r.On)
 	case "commit":
@@ -298,16 +319,18 @@ func asDatabaseError(err error) *DatabaseError {
 // Serve answers requests from input on output until input ends.
 func Serve(driver Driver, version string, input io.Reader, output io.Writer) error {
 	var lock sync.Mutex
+	writer := bufio.NewWriterSize(output, 256*1024)
+	enc := json.NewEncoder(writer)
+	enc.SetEscapeHTML(false)
 	write := func(response Response) {
-		line, err := json.Marshal(response)
-		if err != nil {
-			line, _ = json.Marshal(Response{ID: response.ID, Error: internalError("driver reply: %v", err)})
-		}
 		lock.Lock()
 		defer lock.Unlock()
-		output.Write(append(line, '\n'))
+		if err := enc.Encode(response); err != nil {
+			_ = enc.Encode(Response{ID: response.ID, Error: internalError("driver reply: %v", err)})
+		}
+		_ = writer.Flush()
 	}
-	reader := bufio.NewReader(input)
+	reader := bufio.NewReaderSize(input, 64*1024)
 	var running sync.WaitGroup
 	defer running.Wait()
 	for {
