@@ -3,15 +3,12 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"os"
 )
 
 // DriverVersion must match manifest.json's version (a test checks).
-const DriverVersion = "0.1.7"
-
-func bg() context.Context { return context.Background() }
+const DriverVersion = "0.1.8"
 
 func main() {
 	if err := Serve(NewOracleDriver(), DriverVersion, os.Stdin, os.Stdout); err != nil {

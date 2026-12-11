@@ -1,33 +1,29 @@
-// The process protocol of docklet-driver-api (`protocol.rs`), which Docklet
-// speaks to every driver: one JSON request per line on stdin, one JSON
-// response per line on stdout, each request answered on a goroutine of its
-// own so a cancel reaches a running query. The JSON shapes are the ones
-// `docklet-driver-api` serializes; field names are camelCase.
+// NDJSON process protocol matching docklet-driver-api (`protocol.rs`).
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"sync"
 )
 
-// APIVersion is the docklet-driver-api version these shapes follow.
-const APIVersion = "0.1.2"
+const (
+	APIVersion    = "0.1.2"
+	maxFrameBytes = 128 << 20
+)
 
-// ConnectionConfig is the Oracle variant of the API's ConnectionConfig
-// (`{"kind":"oracle", ...}`).
 type ConnectionConfig struct {
 	Kind        string `json:"kind"`
 	Host        string `json:"host"`
 	Port        int    `json:"port"`
 	ServiceName string `json:"serviceName"`
-	// "serviceName" (the default) or "sid".
-	ConnectBy string `json:"connectBy"`
-	User      string `json:"user"`
-	// "disable" (default), "prefer", or "require".
-	SSLMode string `json:"sslMode,omitempty"`
+	ConnectBy   string `json:"connectBy"`
+	User        string `json:"user"`
+	SSLMode     string `json:"sslMode,omitempty"`
 }
 
 type QueryRequest struct {
@@ -37,7 +33,6 @@ type QueryRequest struct {
 	AllowMutation bool   `json:"allowMutation"`
 }
 
-// Request is any call: `op` says which, and the fields it needs are set.
 type Request struct {
 	ID         uint64            `json:"id"`
 	Op         string            `json:"op"`
@@ -53,15 +48,12 @@ type Request struct {
 	Kind       string            `json:"kind"`
 }
 
-// SchemaObject: an object an export can write.
 type SchemaObject struct {
-	Kind string `json:"kind"`
-	Name string `json:"name"`
-	// Tables: the tables of the same schema its foreign keys point to.
+	Kind       string   `json:"kind"`
+	Name       string   `json:"name"`
 	References []string `json:"references"`
 }
 
-// ExportedDdl: an object's DDL for an export script, a table's foreign keys apart.
 type ExportedDdl struct {
 	DDL         string `json:"ddl"`
 	ForeignKeys string `json:"foreignKeys"`
@@ -73,15 +65,39 @@ type Response struct {
 	Error *DatabaseError `json:"error,omitempty"`
 }
 
-// DatabaseError is the API's error enum, tagged by `code`.
+// DatabaseError is the API's internally-tagged error enum (`code`).
 type DatabaseError struct {
-	Code       string  `json:"code"`
-	Message    string  `json:"message,omitempty"`
-	Kind       string  `json:"kind,omitempty"`
-	Operation  string  `json:"operation,omitempty"`
-	Connection string  `json:"connection,omitempty"`
-	Query      string  `json:"query,omitempty"`
-	SQLState   *string `json:"sqlState,omitempty"`
+	Code, Message, Kind, Operation, Connection, Query string
+	SQLState                                          *string
+}
+
+func (e *DatabaseError) appendJSON(dst []byte) []byte {
+	add := func(dst []byte, k, v string) []byte {
+		return appendJSONString(append(append(dst, `,"`...), k+`":`...), v)
+	}
+	dst = appendJSONString(append(dst, `{"code":`...), e.Code)
+	switch e.Code {
+	case "authenticationFailed", "mutationNotConfirmed":
+	case "unknownConnection":
+		dst = add(dst, "connection", e.Connection)
+	case "unknownQuery", "cancelled":
+		dst = add(dst, "query", e.Query)
+	case "unsupported":
+		dst = add(add(dst, "kind", e.Kind), "operation", e.Operation)
+	case "query":
+		dst = add(dst, "message", e.Message)
+		if e.SQLState != nil {
+			dst = add(dst, "sqlState", *e.SQLState)
+		}
+	default:
+		dst = add(dst, "message", e.Message)
+	}
+	return append(dst, '}')
+}
+
+// MarshalJSON guarantees every error variant emits its required fields even when empty.
+func (e *DatabaseError) MarshalJSON() ([]byte, error) {
+	return e.appendJSON(make([]byte, 0, 96)), nil
 }
 
 func (e *DatabaseError) Error() string {
@@ -91,13 +107,8 @@ func (e *DatabaseError) Error() string {
 	return e.Code
 }
 
-func internalError(format string, args ...any) *DatabaseError {
-	return &DatabaseError{Code: "internal", Message: fmt.Sprintf(format, args...)}
-}
-
-func invalidConfig(message string) *DatabaseError {
-	return &DatabaseError{Code: "invalidConfig", Message: message}
-}
+func internalError(f string, args ...any) *DatabaseError { return &DatabaseError{Code: "internal", Message: fmt.Sprintf(f, args...)} }
+func invalidConfig(msg string) *DatabaseError            { return &DatabaseError{Code: "invalidConfig", Message: msg} }
 
 type Hello struct {
 	Kind          string `json:"kind"`
@@ -118,8 +129,7 @@ type SchemaInfo struct {
 type TableInfo struct {
 	Schema string `json:"schema"`
 	Name   string `json:"name"`
-	// "table" or "view".
-	Kind string `json:"kind"`
+	Kind   string `json:"kind"`
 }
 
 type ColumnInfo struct {
@@ -141,21 +151,19 @@ type QueryColumn struct {
 	DataType string `json:"dataType"`
 }
 
-// Value is a cell: `{"type":"null"}`, `{"type":"int","value":1}`, ...
 type Value struct {
 	Type  string `json:"type"`
 	Value any    `json:"value,omitempty"`
 }
 
 type QueryResult struct {
-	QueryID      string        `json:"queryId"`
-	Columns      []QueryColumn `json:"columns"`
-	Rows         [][]Value     `json:"rows"`
-	RowsAffected *int64        `json:"rowsAffected"`
-	Truncated    bool          `json:"truncated"`
-	ElapsedMs    int64         `json:"elapsedMs"`
-	// A transaction is open on the session: changes wait for commit or rollback.
-	InTransaction bool `json:"inTransaction"`
+	QueryID       string        `json:"queryId"`
+	Columns       []QueryColumn `json:"columns"`
+	Rows          [][]Value     `json:"rows"`
+	RowsAffected  *int64        `json:"rowsAffected"`
+	Truncated     bool          `json:"truncated"`
+	ElapsedMs     int64         `json:"elapsedMs"`
+	InTransaction bool          `json:"inTransaction"`
 }
 
 type IndexColumn struct {
@@ -181,8 +189,7 @@ type ForeignKeyTarget struct {
 }
 
 type ConstraintInfo struct {
-	Name string `json:"name"`
-	// "primaryKey", "unique", "check" or "foreignKey".
+	Name          string            `json:"name"`
 	Kind          string            `json:"kind"`
 	Columns       []string          `json:"columns"`
 	Enabled       bool              `json:"enabled"`
@@ -231,82 +238,73 @@ type TableDetails struct {
 	ViewQuery    *string          `json:"viewQuery"`
 }
 
-// Driver is what the protocol serves: the API's DatabaseDriver.
 type Driver interface {
 	Check() (string, error)
-	Connect(config ConnectionConfig, password *string) (ConnectionSummary, error)
-	TestConnection(config ConnectionConfig, password *string) (ConnectionSummary, error)
-	Disconnect(connection string) error
-	ListSchemas(connection string) ([]SchemaInfo, error)
-	ListTables(connection, schema string) ([]TableInfo, error)
-	ListViews(connection, schema string) ([]TableInfo, error)
-	DescribeTable(connection, schema, table string) (TableDescription, error)
-	ExecuteQuery(connection string, request QueryRequest) (QueryResult, error)
-	CancelQuery(connection, query string) error
-	DescribeDetails(connection, schema, table string) (TableDetails, error)
-	ObjectDDL(connection, schema, name string) (string, error)
-	ListObjects(connection, schema string) ([]SchemaObject, error)
-	ExportDDL(connection, schema, kind, name string) (ExportedDdl, error)
-	SetAutoCommit(connection string, on bool) error
-	Commit(connection string) error
-	Rollback(connection string) error
+	Connect(ConnectionConfig, *string) (ConnectionSummary, error)
+	TestConnection(ConnectionConfig, *string) (ConnectionSummary, error)
+	Disconnect(string) error
+	ListSchemas(string) ([]SchemaInfo, error)
+	ListTables(string, string) ([]TableInfo, error)
+	ListViews(string, string) ([]TableInfo, error)
+	DescribeTable(string, string, string) (TableDescription, error)
+	ExecuteQuery(string, QueryRequest) (QueryResult, error)
+	CancelQuery(string, string) error
+	DescribeDetails(string, string, string) (TableDetails, error)
+	ObjectDDL(string, string, string) (string, error)
+	ListObjects(string, string) ([]SchemaObject, error)
+	ExportDDL(string, string, string, string) (ExportedDdl, error)
+	SetAutoCommit(string, bool) error
+	Commit(string) error
+	Rollback(string) error
 }
 
-func handle(driver Driver, version string, r Request) (any, error) {
-	needConfig := func() (ConnectionConfig, error) {
-		if r.Config == nil {
-			return ConnectionConfig{}, invalidConfig("config is required")
-		}
-		return *r.Config, nil
-	}
+func handle(d Driver, version string, r Request) (any, error) {
 	switch r.Op {
 	case "hello":
 		return Hello{Kind: "oracle", APIVersion: APIVersion, DriverVersion: version}, nil
 	case "check":
-		return driver.Check()
+		return d.Check()
 	case "connect":
-		config, err := needConfig()
-		if err != nil {
-			return nil, err
+		if r.Config == nil {
+			return nil, invalidConfig("config is required")
 		}
-		return driver.Connect(config, r.Password)
+		return d.Connect(*r.Config, r.Password)
 	case "testConnection":
-		config, err := needConfig()
-		if err != nil {
-			return nil, err
+		if r.Config == nil {
+			return nil, invalidConfig("config is required")
 		}
-		return driver.TestConnection(config, r.Password)
+		return d.TestConnection(*r.Config, r.Password)
 	case "disconnect":
-		return nil, driver.Disconnect(r.Connection)
+		return nil, d.Disconnect(r.Connection)
 	case "listSchemas":
-		return driver.ListSchemas(r.Connection)
+		return d.ListSchemas(r.Connection)
 	case "listTables":
-		return driver.ListTables(r.Connection, r.Schema)
+		return d.ListTables(r.Connection, r.Schema)
 	case "listViews":
-		return driver.ListViews(r.Connection, r.Schema)
+		return d.ListViews(r.Connection, r.Schema)
 	case "describeTable":
-		return driver.DescribeTable(r.Connection, r.Schema, r.Table)
+		return d.DescribeTable(r.Connection, r.Schema, r.Table)
 	case "executeQuery":
 		if r.Request == nil {
 			return nil, internalError("bad request: request is required")
 		}
-		return driver.ExecuteQuery(r.Connection, *r.Request)
+		return d.ExecuteQuery(r.Connection, *r.Request)
 	case "cancelQuery":
-		return nil, driver.CancelQuery(r.Connection, r.Query)
+		return nil, d.CancelQuery(r.Connection, r.Query)
 	case "describeDetails":
-		return driver.DescribeDetails(r.Connection, r.Schema, r.Table)
+		return d.DescribeDetails(r.Connection, r.Schema, r.Table)
 	case "objectDdl":
-		return driver.ObjectDDL(r.Connection, r.Schema, r.Name)
+		return d.ObjectDDL(r.Connection, r.Schema, r.Name)
 	case "listObjects":
-		return driver.ListObjects(r.Connection, r.Schema)
+		return d.ListObjects(r.Connection, r.Schema)
 	case "exportDdl":
-		return driver.ExportDDL(r.Connection, r.Schema, r.Kind, r.Name)
+		return d.ExportDDL(r.Connection, r.Schema, r.Kind, r.Name)
 	case "setAutoCommit":
-		return nil, driver.SetAutoCommit(r.Connection, r.On)
+		return nil, d.SetAutoCommit(r.Connection, r.On)
 	case "commit":
-		return nil, driver.Commit(r.Connection)
+		return nil, d.Commit(r.Connection)
 	case "rollback":
-		return nil, driver.Rollback(r.Connection)
+		return nil, d.Rollback(r.Connection)
 	}
 	return nil, &DatabaseError{Code: "unsupported", Kind: "oracle", Operation: r.Op}
 }
@@ -318,40 +316,100 @@ func asDatabaseError(err error) *DatabaseError {
 	return internalError("%v", err)
 }
 
-// Serve answers requests from input on output until input ends.
+func encodeFrame(r Response) []byte {
+	// Fast zero-reflection, zero-json.compact path for QueryResult & DatabaseError frames.
+	if r.Error != nil {
+		dst := strconv.AppendUint(append(make([]byte, 0, 128), `{"id":`...), r.ID, 10)
+		dst = r.Error.appendJSON(append(dst, `,"error":`...))
+		return append(dst, '}', '\n')
+	}
+	if qr, ok := r.OK.(QueryResult); ok {
+		est := 160 + len(qr.Columns)*48
+		if len(qr.Rows) > 0 {
+			rowEst := 8
+			for _, cell := range qr.Rows[0] {
+				switch v := cell.Value.(type) {
+				case byteArray:
+					rowEst += len(v)*4 + 24
+				case []byte:
+					rowEst += len(v)*4 + 24
+				case string:
+					rowEst += len(v) + 24
+				default:
+					rowEst += 28
+				}
+			}
+			est += len(qr.Rows) * rowEst
+		}
+		dst := strconv.AppendUint(append(make([]byte, 0, est), `{"id":`...), r.ID, 10)
+		dst = qr.appendJSON(append(dst, `,"ok":`...))
+		return append(dst, '}', '\n')
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r); err != nil {
+		buf.Reset()
+		_ = enc.Encode(Response{ID: r.ID, Error: internalError("driver reply: %v", err)})
+	}
+	return buf.Bytes()
+}
+
+func readLine(r *bufio.Reader) ([]byte, bool, error) {
+	var line []byte
+	tooLarge := false
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if !tooLarge {
+			if len(line)+len(chunk) > maxFrameBytes {
+				tooLarge, line = true, nil
+			} else {
+				line = append(line, chunk...)
+			}
+		}
+		if err != nil || !isPrefix {
+			return line, tooLarge, err
+		}
+	}
+}
+
+// Serve answers NDJSON requests concurrently until EOF.
 func Serve(driver Driver, version string, input io.Reader, output io.Writer) error {
 	var lock sync.Mutex
 	writer := bufio.NewWriterSize(output, 256*1024)
-	enc := json.NewEncoder(writer)
-	enc.SetEscapeHTML(false)
-	write := func(response Response) {
+	write := func(resp Response) {
+		frame := encodeFrame(resp)
 		lock.Lock()
-		defer lock.Unlock()
-		if err := enc.Encode(response); err != nil {
-			_ = enc.Encode(Response{ID: response.ID, Error: internalError("driver reply: %v", err)})
-		}
+		_, _ = writer.Write(frame)
 		_ = writer.Flush()
+		lock.Unlock()
 	}
 	reader := bufio.NewReaderSize(input, 64*1024)
 	var running sync.WaitGroup
 	defer running.Wait()
 	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			var request Request
-			if jsonErr := json.Unmarshal(line, &request); jsonErr != nil {
-				write(Response{ID: request.ID, Error: internalError("bad request: %v", jsonErr)})
+		line, tooLarge, err := readLine(reader)
+		if tooLarge {
+			write(Response{Error: internalError("request exceeds %d bytes", maxFrameBytes)})
+		} else if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			var req Request
+			if jerr := json.Unmarshal(trimmed, &req); jerr != nil {
+				write(Response{ID: req.ID, Error: internalError("bad request: %v", jerr)})
 			} else {
 				running.Add(1)
-				go func() {
+				go func(req Request) {
 					defer running.Done()
-					ok, err := handle(driver, version, request)
-					if err != nil {
-						write(Response{ID: request.ID, Error: asDatabaseError(err)})
+					defer func() {
+						if rec := recover(); rec != nil {
+							write(Response{ID: req.ID, Error: internalError("driver panic: %v", rec)})
+						}
+					}()
+					if ok, herr := handle(driver, version, req); herr != nil {
+						write(Response{ID: req.ID, Error: asDatabaseError(herr)})
 					} else {
-						write(Response{ID: request.ID, OK: nullable(ok)})
+						write(Response{ID: req.ID, OK: nullable(ok)})
 					}
-				}()
+				}(req)
 			}
 		}
 		if err == io.EOF {
@@ -363,7 +421,6 @@ func Serve(driver Driver, version string, input io.Reader, output io.Writer) err
 	}
 }
 
-// nullable makes a nil answer `"ok":null` rather than no `ok` at all.
 func nullable(v any) any {
 	if v == nil {
 		return json.RawMessage("null")
